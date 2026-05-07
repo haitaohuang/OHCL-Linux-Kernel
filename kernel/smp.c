@@ -985,6 +985,7 @@ static int __init maxcpus(char *str)
 early_param("maxcpus", maxcpus);
 
 static cpumask_var_t cpu_boot_mask;
+static bool cpu_boot_mask_set;
 
 static int __init boot_cpus(char *str)
 {
@@ -997,8 +998,9 @@ static int __init boot_cpus(char *str)
 		pr_warn("Invalid %s parameter\n", __func__);
 		goto ret;
 	}
-	cpu_boot_mask = mask;
-	mask = NULL;
+	alloc_bootmem_cpumask_var(&cpu_boot_mask);
+	cpumask_copy(cpu_boot_mask, mask);
+	cpu_boot_mask_set = true;
 ret:
 	free_bootmem_cpumask_var(mask);
 	return 1;
@@ -1028,7 +1030,8 @@ void __init smp_init(void)
 
 	pr_info("Bringing up secondary CPUs ...\n");
 
-	bringup_nonboot_cpus(setup_max_cpus, cpu_boot_mask);
+	bringup_nonboot_cpus(setup_max_cpus,
+		cpu_boot_mask_set ? cpu_boot_mask : NULL);
 
 	num_nodes = num_online_nodes();
 	num_cpus  = num_online_cpus();

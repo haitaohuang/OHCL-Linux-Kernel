@@ -759,7 +759,7 @@ union hv_x64_register_sev_gpa_page {
 } __packed;
 
 union hv_register_value {
-	u128 reg128;
+	struct { u64 low; u64 high; } reg128;
 	u64 reg64;
 	u32 reg32;
 	u16 reg16;
