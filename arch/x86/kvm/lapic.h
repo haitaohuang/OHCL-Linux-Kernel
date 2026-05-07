@@ -84,6 +84,46 @@ struct kvm_lapic {
 	int nr_lvt_entries;
 };
 
+static inline u32 __kvm_lapic_get_reg(char *regs, int reg_off)
+{
+	return *((u32 *)(regs + reg_off));
+}
+
+static inline u32 kvm_lapic_get_reg(struct kvm_lapic *apic, int reg_off)
+{
+	return __kvm_lapic_get_reg(apic->regs, reg_off);
+}
+
+static inline void __kvm_lapic_set_reg(char *regs, int reg_off, u32 val)
+{
+	*((u32 *)(regs + reg_off)) = val;
+}
+
+static inline void kvm_lapic_set_reg(struct kvm_lapic *apic, int reg_off, u32 val)
+{
+	__kvm_lapic_set_reg(apic->regs, reg_off, val);
+}
+
+static inline u64 __kvm_lapic_get_reg64(char *regs, int reg_off)
+{
+	return *((u64 *)(regs + reg_off));
+}
+
+static inline u64 kvm_lapic_get_reg64(struct kvm_lapic *apic, int reg_off)
+{
+	return __kvm_lapic_get_reg64(apic->regs, reg_off);
+}
+
+static inline void __kvm_lapic_set_reg64(char *regs, int reg_off, u64 val)
+{
+	*((u64 *)(regs + reg_off)) = val;
+}
+
+static inline void kvm_lapic_set_reg64(struct kvm_lapic *apic, int reg_off, u64 val)
+{
+	__kvm_lapic_set_reg64(apic->regs, reg_off, val);
+}
+
 struct dest_map;
 
 int kvm_create_lapic(struct kvm_vcpu *vcpu);
