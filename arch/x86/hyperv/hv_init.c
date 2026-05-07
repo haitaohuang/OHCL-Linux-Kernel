@@ -360,6 +360,18 @@ static void __init hv_get_partition_id(void)
  * 2. Register Hyper-V specific clocksource.
  * 3. Setup Hyper-V specific APIC entry points.
  */
+/*
+ * HACK: get_vtl() stub when HYPERV_VTL_MODE is disabled.
+ * The real implementation lives in hv_vtl.c which is only built with
+ * CONFIG_HYPERV_VTL_MODE=y. Without VTL mode, VTL is always 0.
+ */
+#ifndef CONFIG_HYPERV_VTL_MODE
+u8 get_vtl(void)
+{
+	return 0;
+}
+#endif
+
 void __init hyperv_init(void)
 {
 	u64 guest_id;

@@ -7,10 +7,10 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/cc_platform.h>
 #include <asm/apicdef.h>
 #include <asm/apic.h>
 #include <asm/nmi.h>
-
 #include "../perf_event.h"
 
 static DEFINE_PER_CPU(unsigned long, perf_nmi_tstamp);
@@ -1516,6 +1516,16 @@ static int __init amd_core_pmu_init(void)
 __init int amd_pmu_init(void)
 {
 	int ret;
+
+	/*
+	 * HACK (nested SNP): host #VC handler returns ES_VMM_ERROR for
+	 * unhandled AMD perfctr MSRs, causing a panic in check_hw_exists
+	 * during rdmsrl_safe. Skip PMU init entirely under SEV-SNP.
+	 */
+	if (cc_platform_has(CC_ATTR_GUEST_SEV_SNP)) {
+		pr_info("amd_pmu: disabled in SEV-SNP guest (nested SNP hack)\n");
+		return -ENODEV;
+	}
 
 	/* Performance-monitoring supported from K7 and later: */
 	if (boot_cpu_data.x86 < 6)
