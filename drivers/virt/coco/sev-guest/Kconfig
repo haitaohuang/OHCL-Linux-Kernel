@@ -14,3 +14,15 @@ config SEV_GUEST
 	  attestation report and more.
 
 	  If you choose 'M' here, this module will be called sev-guest.
+
+config SEV_GUEST_MIGRATION_KUNIT_TEST
+	bool "KUnit tests for SNP migration guest messages" if !KUNIT_ALL_TESTS
+	depends on SEV_GUEST && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Test the sev-guest ioctl support for the VERIFY_REPORT,
+	  SET_MIGRATION_INFO, SET_HANDOFF_SECRET, and REBIND guest messages.
+	  The tests use an internal simulated transport and do not require
+	  SEV-SNP hardware.
+
+	  If unsure, say N.

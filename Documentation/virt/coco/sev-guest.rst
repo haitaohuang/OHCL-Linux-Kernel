@@ -141,7 +141,41 @@ be updated with the expected value.
 
 See GHCB specification for further detail on how to parse the certificate blob.
 
-2.4 SNP_PLATFORM_STATUS
+2.4 SNP_GUEST_MSG
+-----------------
+:Technology: sev-snp
+:Type: guest ioctl
+:Parameters (in/out): struct snp_guest_msg_ioctl
+:Returns (out): struct snp_guest_msg_resp on success, -negative on error
+
+The SNP_GUEST_MSG ioctl provides an allowlisted interface for the version 1
+VERIFY_REPORT, SET_MIGRATION_INFO, SET_HANDOFF_SECRET, and REBIND
+migration-agent guest messages.  The ``msg_type``, ``msg_version``,
+``req_len``, and ``resp_len`` fields must exactly match one of the following
+request/response pairs:
+
+========================== ======= ======== ============= ==============
+Operation                  Request Response Request bytes Response bytes
+========================== ======= ======== ============= ==============
+VERIFY_REPORT              32      33       0x4a0         0x10
+SET_MIGRATION_INFO         34      35       0x90          0x10
+SET_HANDOFF_SECRET         36      37       0x48          0x10
+REBIND                     38      39       0xa8          0x10
+========================== ======= ======== ============= ==============
+
+``req_data`` and ``resp_data`` point to the corresponding typed request and
+``struct snp_guest_msg_resp``.  Flags and reserved fields must be zero.
+The response ``status`` is an authenticated firmware result: a nonzero status
+is returned with ioctl success.  Negative ioctl results report validation,
+copy, transport, encryption, authentication, or response-framing failures.
+Outer firmware and VMM errors remain available in ``exitinfo2``.
+
+The ioctl does not accept arbitrary SNP guest-message types.  Linux validates
+fixed framing, page alignment, control bits, and the version 1 migration
+algorithm.  Firmware remains responsible for validating guest-context
+addresses, report IDs, bindings, secrets, signatures, and guest state.
+
+2.5 SNP_PLATFORM_STATUS
 -----------------------
 :Technology: sev-snp
 :Type: hypervisor ioctl cmd
@@ -152,7 +186,7 @@ The SNP_PLATFORM_STATUS command is used to query the SNP platform status. The
 status includes API major, minor version and more. See the SEV-SNP
 specification for further details.
 
-2.5 SNP_COMMIT
+2.6 SNP_COMMIT
 --------------
 :Technology: sev-snp
 :Type: hypervisor ioctl cmd
@@ -163,7 +197,7 @@ SEV-SNP firmware SNP_COMMIT command. This prevents roll-back to a previously
 committed firmware version. This will also update the reported TCB to match
 that of the currently installed firmware.
 
-2.6 SNP_SET_CONFIG
+2.7 SNP_SET_CONFIG
 ------------------
 :Technology: sev-snp
 :Type: hypervisor ioctl cmd
@@ -176,7 +210,7 @@ to SNP_CONFIG command defined in the SEV-SNP spec. The current values of
 the firmware parameters affected by this command can be queried via
 SNP_PLATFORM_STATUS.
 
-2.7 SNP_VLEK_LOAD
+2.8 SNP_VLEK_LOAD
 -----------------
 :Technology: sev-snp
 :Type: hypervisor ioctl cmd

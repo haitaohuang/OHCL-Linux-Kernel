@@ -45,6 +45,13 @@ struct snp_guest_crypto {
 	int iv_len, a_len;
 };
 
+struct snp_guest_dev;
+
+struct snp_guest_transport_ops {
+	int (*issue_guest_request)(struct snp_guest_dev *snp_dev, u64 exit_code,
+				   struct snp_guest_request_ioctl *rio);
+};
+
 struct snp_guest_dev {
 	struct device *dev;
 	struct miscdevice misc;
@@ -69,6 +76,15 @@ struct snp_guest_dev {
 	} req;
 	u32 *os_area_msg_seqno;
 	u8 *vmpck;
+	u8 vmpck_id;
+
+	const struct snp_guest_transport_ops *transport;
+	void *transport_data;
+
+#if IS_ENABLED(CONFIG_SEV_GUEST_MIGRATION_KUNIT_TEST)
+	void (*test_request_wiped)(struct snp_guest_dev *snp_dev,
+				   const void *req, size_t size);
+#endif
 };
 
 /*
@@ -115,7 +131,7 @@ static bool is_vmpck_empty(struct snp_guest_dev *snp_dev)
 static void snp_disable_vmpck(struct snp_guest_dev *snp_dev)
 {
 	dev_alert(snp_dev->dev, "Disabling VMPCK%d communication key to prevent IV reuse.\n",
-		  vmpck_id);
+		  snp_dev->vmpck_id);
 	memzero_explicit(snp_dev->vmpck, VMPCK_KEY_LEN);
 	snp_dev->vmpck = NULL;
 }
@@ -288,7 +304,8 @@ static int dec_payload(struct snp_guest_dev *snp_dev, struct snp_guest_msg *msg,
 	return enc_dec_message(crypto, msg, msg->payload, plaintext, len, false);
 }
 
-static int verify_and_dec_payload(struct snp_guest_dev *snp_dev, void *payload, u32 sz)
+static int verify_and_dec_payload(struct snp_guest_dev *snp_dev, void *payload, u32 sz,
+				  u8 resp_type, u16 resp_size)
 {
 	struct snp_guest_crypto *crypto = snp_dev->crypto;
 	struct snp_guest_msg *resp_msg = &snp_dev->secret_response;
@@ -296,20 +313,23 @@ static int verify_and_dec_payload(struct snp_guest_dev *snp_dev, void *payload, 
 	struct snp_guest_msg_hdr *req_msg_hdr = &req_msg->hdr;
 	struct snp_guest_msg_hdr *resp_msg_hdr = &resp_msg->hdr;
 
+	/* Copy response from shared memory to encrypted memory. */
+	memcpy(resp_msg, snp_dev->response, sizeof(*resp_msg));
+
 	pr_debug("response [seqno %lld type %d version %d sz %d]\n",
 		 resp_msg_hdr->msg_seqno, resp_msg_hdr->msg_type, resp_msg_hdr->msg_version,
 		 resp_msg_hdr->msg_sz);
-
-	/* Copy response from shared memory to encrypted memory. */
-	memcpy(resp_msg, snp_dev->response, sizeof(*resp_msg));
 
 	/* Verify that the sequence counter is incremented by 1 */
 	if (unlikely(resp_msg_hdr->msg_seqno != (req_msg_hdr->msg_seqno + 1)))
 		return -EBADMSG;
 
 	/* Verify response message type and version number. */
-	if (resp_msg_hdr->msg_type != (req_msg_hdr->msg_type + 1) ||
+	if (resp_msg_hdr->msg_type != resp_type ||
 	    resp_msg_hdr->msg_version != req_msg_hdr->msg_version)
+		return -EBADMSG;
+
+	if (resp_size && resp_msg_hdr->msg_sz != resp_size)
 		return -EBADMSG;
 
 	/*
@@ -337,7 +357,7 @@ static int enc_payload(struct snp_guest_dev *snp_dev, u64 seqno, int version, u8
 	hdr->msg_type = type;
 	hdr->msg_version = version;
 	hdr->msg_seqno = seqno;
-	hdr->msg_vmpck = vmpck_id;
+	hdr->msg_vmpck = snp_dev->vmpck_id;
 	hdr->msg_sz = sz;
 
 	/* Verify the sequence number is non-zero */
@@ -349,6 +369,16 @@ static int enc_payload(struct snp_guest_dev *snp_dev, u64 seqno, int version, u8
 
 	return __enc_payload(snp_dev, msg, payload, sz);
 }
+
+static int snp_issue_guest_request_transport(struct snp_guest_dev *snp_dev, u64 exit_code,
+					     struct snp_guest_request_ioctl *rio)
+{
+	return snp_issue_guest_request(exit_code, &snp_dev->input, rio);
+}
+
+static const struct snp_guest_transport_ops snp_guest_transport = {
+	.issue_guest_request = snp_issue_guest_request_transport,
+};
 
 static int __handle_guest_request(struct snp_guest_dev *snp_dev, u64 exit_code,
 				  struct snp_guest_request_ioctl *rio)
@@ -365,7 +395,7 @@ retry_request:
 	 * sequence number must be incremented or the VMPCK must be deleted to
 	 * prevent reuse of the IV.
 	 */
-	rc = snp_issue_guest_request(exit_code, &snp_dev->input, rio);
+	rc = snp_dev->transport->issue_guest_request(snp_dev, exit_code, rio);
 	switch (rc) {
 	case -ENOSPC:
 		/*
@@ -437,9 +467,9 @@ retry_request:
 }
 
 static int handle_guest_request(struct snp_guest_dev *snp_dev, u64 exit_code,
-				struct snp_guest_request_ioctl *rio, u8 type,
+				struct snp_guest_request_ioctl *rio, u8 type, u8 resp_type,
 				void *req_buf, size_t req_sz, void *resp_buf,
-				u32 resp_sz)
+				u32 resp_buf_sz, u16 resp_sz)
 {
 	u64 seqno;
 	int rc;
@@ -478,7 +508,7 @@ static int handle_guest_request(struct snp_guest_dev *snp_dev, u64 exit_code,
 		return rc;
 	}
 
-	rc = verify_and_dec_payload(snp_dev, resp_buf, resp_sz);
+	rc = verify_and_dec_payload(snp_dev, resp_buf, resp_buf_sz, resp_type, resp_sz);
 	if (rc) {
 		dev_alert(snp_dev->dev, "Detected unexpected decode failure from ASP. rc: %d\n", rc);
 		snp_disable_vmpck(snp_dev);
@@ -518,8 +548,10 @@ static int get_report(struct snp_guest_dev *snp_dev, struct snp_guest_request_io
 	if (!report_resp)
 		return -ENOMEM;
 
-	rc = handle_guest_request(snp_dev, SVM_VMGEXIT_GUEST_REQUEST, arg, SNP_MSG_REPORT_REQ,
-				  report_req, sizeof(*report_req), report_resp->data, resp_len);
+	rc = handle_guest_request(snp_dev, SVM_VMGEXIT_GUEST_REQUEST, arg,
+				  SNP_MSG_REPORT_REQ, SNP_MSG_REPORT_RSP,
+				  report_req, sizeof(*report_req), report_resp->data,
+				  resp_len, 0);
 	if (rc)
 		goto e_free;
 
@@ -558,8 +590,10 @@ static int get_derived_key(struct snp_guest_dev *snp_dev, struct snp_guest_reque
 			   sizeof(*derived_key_req)))
 		return -EFAULT;
 
-	rc = handle_guest_request(snp_dev, SVM_VMGEXIT_GUEST_REQUEST, arg, SNP_MSG_KEY_REQ,
-				  derived_key_req, sizeof(*derived_key_req), buf, resp_len);
+	rc = handle_guest_request(snp_dev, SVM_VMGEXIT_GUEST_REQUEST, arg,
+				  SNP_MSG_KEY_REQ, SNP_MSG_KEY_RSP,
+				  derived_key_req, sizeof(*derived_key_req), buf,
+				  resp_len, 0);
 	if (rc)
 		return rc;
 
@@ -628,9 +662,10 @@ cmd:
 		return -ENOMEM;
 
 	snp_dev->input.data_npages = npages;
-	ret = handle_guest_request(snp_dev, SVM_VMGEXIT_EXT_GUEST_REQUEST, arg, SNP_MSG_REPORT_REQ,
+	ret = handle_guest_request(snp_dev, SVM_VMGEXIT_EXT_GUEST_REQUEST, arg,
+				   SNP_MSG_REPORT_REQ, SNP_MSG_REPORT_RSP,
 				   &report_req->data, sizeof(report_req->data),
-				   report_resp->data, resp_len);
+				   report_resp->data, resp_len, 0);
 
 	/* If certs length is invalid then copy the returned length */
 	if (arg->vmm_error == SNP_GUEST_VMM_ERR_INVALID_LEN) {
@@ -656,6 +691,295 @@ e_free:
 	return ret;
 }
 
+struct snp_guest_msg_desc {
+	u8 req_type;
+	u8 resp_type;
+	u8 version;
+	u16 req_size;
+	u16 resp_size;
+	bool sensitive;
+	int (*validate)(const void *req);
+};
+
+static_assert(SNP_MSG_VERIFY_REPORT_REQ == SNP_GUEST_MSG_VERIFY_REPORT_REQ);
+static_assert(SNP_MSG_VERIFY_REPORT_RSP == SNP_GUEST_MSG_VERIFY_REPORT_RSP);
+static_assert(SNP_MSG_SET_MIGRATION_INFO_REQ == SNP_GUEST_MSG_SET_MIGRATION_INFO_REQ);
+static_assert(SNP_MSG_SET_MIGRATION_INFO_RSP == SNP_GUEST_MSG_SET_MIGRATION_INFO_RSP);
+static_assert(SNP_MSG_SET_HANDOFF_SECRET_REQ == SNP_GUEST_MSG_SET_HANDOFF_SECRET_REQ);
+static_assert(SNP_MSG_SET_HANDOFF_SECRET_RSP == SNP_GUEST_MSG_SET_HANDOFF_SECRET_RSP);
+static_assert(SNP_MSG_REBIND_REQ == SNP_GUEST_MSG_REBIND_REQ);
+static_assert(SNP_MSG_REBIND_RSP == SNP_GUEST_MSG_REBIND_RSP);
+
+static_assert(sizeof(struct snp_verify_report_req) == 0x4a0);
+static_assert(offsetof(struct snp_verify_report_req, report) == 0);
+static_assert(sizeof(struct snp_set_migration_info_req) == 0x90);
+static_assert(offsetof(struct snp_set_migration_info_req, gctx_paddr) == 0);
+static_assert(offsetof(struct snp_set_migration_info_req, report_id) == 0x08);
+static_assert(offsetof(struct snp_set_migration_info_req, migration_key) == 0x28);
+static_assert(offsetof(struct snp_set_migration_info_req, migration_data) == 0x48);
+static_assert(offsetof(struct snp_set_migration_info_req, control) == 0x88);
+static_assert(sizeof(struct snp_set_handoff_secret_req) == 0x48);
+static_assert(offsetof(struct snp_set_handoff_secret_req, gctx_paddr) == 0);
+static_assert(offsetof(struct snp_set_handoff_secret_req, report_id) == 0x08);
+static_assert(offsetof(struct snp_set_handoff_secret_req, handoff_secret) == 0x28);
+static_assert(sizeof(struct snp_rebind_req) == 0xa8);
+static_assert(offsetof(struct snp_rebind_req, gctx_paddr) == 0);
+static_assert(offsetof(struct snp_rebind_req, report_id) == 0x08);
+static_assert(offsetof(struct snp_rebind_req, handoff_secret) == 0x28);
+static_assert(offsetof(struct snp_rebind_req, new_handoff_secret) == 0x48);
+static_assert(offsetof(struct snp_rebind_req, migration_data) == 0x68);
+static_assert(sizeof(struct snp_guest_msg_resp) == 0x10);
+static_assert(offsetof(struct snp_guest_msg_resp, status) == 0);
+static_assert(offsetof(struct snp_guest_msg_resp, rsvd) == 0x04);
+
+static int validate_verify_report(const void *data)
+{
+	return 0;
+}
+
+static int validate_set_migration_info(const void *data)
+{
+	const struct snp_set_migration_info_req *req = data;
+	u64 control = req->control;
+	u64 role;
+
+	if (!IS_ALIGNED(req->gctx_paddr, PAGE_SIZE))
+		return -EINVAL;
+
+	if ((control & SNP_MIGRATION_INFO_ALG_MASK) != SNP_MIGRATION_ALG_AES_GCM_256)
+		return -EINVAL;
+
+	if (control & SNP_MIGRATION_INFO_RSVD_MASK)
+		return -EINVAL;
+
+	role = (control & SNP_MIGRATION_INFO_ROLE_MASK) >>
+	       SNP_MIGRATION_INFO_ROLE_SHIFT;
+	if (role > SNP_MIGRATION_ROLE_RECEIVING)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int validate_set_handoff_secret(const void *data)
+{
+	const struct snp_set_handoff_secret_req *req = data;
+
+	if (!IS_ALIGNED(req->gctx_paddr, PAGE_SIZE))
+		return -EINVAL;
+
+	return 0;
+}
+
+static int validate_rebind(const void *data)
+{
+	const struct snp_rebind_req *req = data;
+
+	if (req->gctx_paddr & SNP_REBIND_RSVD_MASK)
+		return -EINVAL;
+
+	return 0;
+}
+
+static const struct snp_guest_msg_desc snp_guest_msg_descs[] = {
+	{
+		.req_type = SNP_MSG_VERIFY_REPORT_REQ,
+		.resp_type = SNP_MSG_VERIFY_REPORT_RSP,
+		.version = SNP_GUEST_MSG_VERSION_1,
+		.req_size = sizeof(struct snp_verify_report_req),
+		.resp_size = sizeof(struct snp_guest_msg_resp),
+		.validate = validate_verify_report,
+	},
+	{
+		.req_type = SNP_MSG_SET_MIGRATION_INFO_REQ,
+		.resp_type = SNP_MSG_SET_MIGRATION_INFO_RSP,
+		.version = SNP_GUEST_MSG_VERSION_1,
+		.req_size = sizeof(struct snp_set_migration_info_req),
+		.resp_size = sizeof(struct snp_guest_msg_resp),
+		.sensitive = true,
+		.validate = validate_set_migration_info,
+	},
+	{
+		.req_type = SNP_MSG_SET_HANDOFF_SECRET_REQ,
+		.resp_type = SNP_MSG_SET_HANDOFF_SECRET_RSP,
+		.version = SNP_GUEST_MSG_VERSION_1,
+		.req_size = sizeof(struct snp_set_handoff_secret_req),
+		.resp_size = sizeof(struct snp_guest_msg_resp),
+		.sensitive = true,
+		.validate = validate_set_handoff_secret,
+	},
+	{
+		.req_type = SNP_MSG_REBIND_REQ,
+		.resp_type = SNP_MSG_REBIND_RSP,
+		.version = SNP_GUEST_MSG_VERSION_1,
+		.req_size = sizeof(struct snp_rebind_req),
+		.resp_size = sizeof(struct snp_guest_msg_resp),
+		.sensitive = true,
+		.validate = validate_rebind,
+	},
+};
+
+static const struct snp_guest_msg_desc *find_snp_guest_msg_desc(u8 type, u8 version)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(snp_guest_msg_descs); i++) {
+		const struct snp_guest_msg_desc *desc = &snp_guest_msg_descs[i];
+
+		if (desc->req_type == type && desc->version == version)
+			return desc;
+	}
+
+	return NULL;
+}
+
+static int validate_snp_guest_msg_ioctl(const struct snp_guest_msg_ioctl *arg,
+					const struct snp_guest_msg_desc **desc)
+{
+	const struct snp_guest_msg_desc *match;
+
+	if (arg->flags || arg->rsvd0 || memchr_inv(arg->rsvd1, 0, sizeof(arg->rsvd1)))
+		return -EINVAL;
+
+	match = find_snp_guest_msg_desc(arg->msg_type, arg->msg_version);
+	if (!match)
+		return -EINVAL;
+
+	if (arg->req_len != match->req_size || arg->resp_len != match->resp_size)
+		return -EINVAL;
+
+	if (!arg->req_data || !arg->resp_data)
+		return -EINVAL;
+
+	if (match->req_size > sizeof(((struct snp_guest_msg *)0)->payload) ||
+	    match->resp_size > sizeof(((struct snp_guest_msg *)0)->payload))
+		return -EINVAL;
+
+	*desc = match;
+	return 0;
+}
+
+static void free_snp_guest_msg_req(struct snp_guest_dev *snp_dev,
+				   const struct snp_guest_msg_desc *desc, void *req)
+{
+	if (desc->sensitive) {
+		memzero_explicit(req, desc->req_size);
+#if IS_ENABLED(CONFIG_SEV_GUEST_MIGRATION_KUNIT_TEST)
+		if (snp_dev->test_request_wiped)
+			snp_dev->test_request_wiped(snp_dev, req, desc->req_size);
+#endif
+		kfree_sensitive(req);
+	} else {
+		kfree(req);
+	}
+}
+
+static int issue_snp_guest_msg(struct snp_guest_dev *snp_dev,
+			       struct snp_guest_msg_ioctl *arg,
+			       const struct snp_guest_msg_desc *desc,
+			       const struct snp_req_resp *io)
+{
+	struct snp_guest_request_ioctl rio = {
+		.msg_version = arg->msg_version,
+		.exitinfo2 = arg->exitinfo2,
+	};
+	struct snp_guest_msg_resp *resp;
+	size_t resp_buf_size;
+	void *req;
+	int ret;
+
+	lockdep_assert_held(&snp_cmd_mutex);
+
+	req = kzalloc(desc->req_size, GFP_KERNEL_ACCOUNT);
+	if (!req)
+		return -ENOMEM;
+
+	resp_buf_size = desc->resp_size + snp_dev->crypto->a_len;
+	resp = kzalloc(resp_buf_size, GFP_KERNEL_ACCOUNT);
+	if (!resp) {
+		ret = -ENOMEM;
+		goto free_req;
+	}
+
+	if (copy_from_sockptr(req, io->req_data, desc->req_size)) {
+		ret = -EFAULT;
+		goto free_resp;
+	}
+
+	ret = desc->validate(req);
+	if (ret)
+		goto free_resp;
+
+	ret = handle_guest_request(snp_dev, SVM_VMGEXIT_GUEST_REQUEST, &rio,
+				   desc->req_type, desc->resp_type, req, desc->req_size,
+				   resp, resp_buf_size, desc->resp_size);
+	arg->exitinfo2 = rio.exitinfo2;
+	if (ret)
+		goto free_resp;
+
+	if (memchr_inv(resp->rsvd, 0, sizeof(resp->rsvd))) {
+		snp_disable_vmpck(snp_dev);
+		ret = -EBADMSG;
+		goto free_resp;
+	}
+
+	if (copy_to_sockptr(io->resp_data, resp, desc->resp_size))
+		ret = -EFAULT;
+
+free_resp:
+	kfree(resp);
+free_req:
+	free_snp_guest_msg_req(snp_dev, desc, req);
+	return ret;
+}
+
+static int snp_guest_msg_request(struct snp_guest_dev *snp_dev,
+				 struct snp_guest_msg_ioctl *arg,
+				 const struct snp_guest_msg_desc *desc,
+				 const struct snp_req_resp *io)
+{
+	int ret;
+
+	mutex_lock(&snp_cmd_mutex);
+
+	if (is_vmpck_empty(snp_dev)) {
+		dev_err_ratelimited(snp_dev->dev, "VMPCK is disabled\n");
+		ret = -ENOTTY;
+		goto unlock;
+	}
+
+	ret = issue_snp_guest_msg(snp_dev, arg, desc, io);
+
+unlock:
+	mutex_unlock(&snp_cmd_mutex);
+	return ret;
+}
+
+static long snp_guest_msg_ioctl(struct snp_guest_dev *snp_dev, void __user *argp)
+{
+	const struct snp_guest_msg_desc *desc;
+	struct snp_guest_msg_ioctl input;
+	struct snp_req_resp io;
+	int ret;
+
+	if (copy_from_user(&input, argp, sizeof(input)))
+		return -EFAULT;
+
+	ret = validate_snp_guest_msg_ioctl(&input, &desc);
+	if (ret)
+		return ret;
+
+	input.exitinfo2 = 0xff;
+	io.req_data = USER_SOCKPTR((void __user *)input.req_data);
+	io.resp_data = USER_SOCKPTR((void __user *)input.resp_data);
+
+	ret = snp_guest_msg_request(snp_dev, &input, desc, &io);
+
+	if (input.exitinfo2 && copy_to_user(argp, &input, sizeof(input)))
+		return -EFAULT;
+
+	return ret;
+}
+
 static long snp_guest_ioctl(struct file *file, unsigned int ioctl, unsigned long arg)
 {
 	struct snp_guest_dev *snp_dev = to_snp_dev(file);
@@ -663,6 +987,9 @@ static long snp_guest_ioctl(struct file *file, unsigned int ioctl, unsigned long
 	struct snp_guest_request_ioctl input;
 	struct snp_req_resp io;
 	int ret = -ENOTTY;
+
+	if (ioctl == SNP_GUEST_MSG)
+		return snp_guest_msg_ioctl(snp_dev, argp);
 
 	if (copy_from_user(&input, argp, sizeof(input)))
 		return -EFAULT;
@@ -1132,6 +1459,8 @@ static int __init sev_guest_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, snp_dev);
 	snp_dev->dev = dev;
 	snp_dev->secrets = secrets;
+	snp_dev->vmpck_id = vmpck_id;
+	snp_dev->transport = &snp_guest_transport;
 
 	/* Allocate the shared page used for the request and response message. */
 	snp_dev->request = alloc_shared_pages(dev, sizeof(struct snp_guest_msg));
@@ -1217,6 +1546,10 @@ static struct platform_driver sev_guest_driver __refdata = {
 		.name = "sev-guest",
 	},
 };
+
+#if IS_ENABLED(CONFIG_SEV_GUEST_MIGRATION_KUNIT_TEST)
+#include "sev-guest-test.c"
+#endif
 
 module_platform_driver_probe(sev_guest_driver, sev_guest_probe);
 
