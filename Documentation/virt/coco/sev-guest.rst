@@ -175,6 +175,14 @@ fixed framing, page alignment, control bits, and the version 1 migration
 algorithm.  Firmware remains responsible for validating guest-context
 addresses, report IDs, bindings, secrets, signatures, and guest state.
 
+For development diagnostics, the root-only ``unsafe_debug_plaintext`` module
+parameter logs request framing and a hex dump of the payload immediately
+before encryption.  It defaults to disabled.  Enabling it can expose
+migration keys, handoff secrets, reports, and other confidential data in the
+kernel log, so it must never be enabled on a production system.  A minimal
+Rust example that temporarily enables the parameter and issues
+all four allowlisted messages is provided in ``tools/sev-guest/hello-ma``.
+
 2.5 SNP_PLATFORM_STATUS
 -----------------------
 :Technology: sev-snp

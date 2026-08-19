@@ -98,6 +98,11 @@ static int vmpck_id = -1;
 module_param(vmpck_id, int, 0444);
 MODULE_PARM_DESC(vmpck_id, "The VMPCK ID to use when communicating with the PSP.");
 
+static bool unsafe_debug_plaintext;
+module_param(unsafe_debug_plaintext, bool, 0600);
+MODULE_PARM_DESC(unsafe_debug_plaintext,
+		 "Log plaintext guest requests before encryption (DANGEROUS: exposes secrets).");
+
 /* Mutex to serialize the shared buffer access and command handling. */
 static DEFINE_MUTEX(snp_cmd_mutex);
 
@@ -366,6 +371,17 @@ static int enc_payload(struct snp_guest_dev *snp_dev, u64 seqno, int version, u8
 
 	pr_debug("request [seqno %lld type %d version %d sz %d]\n",
 		 hdr->msg_seqno, hdr->msg_type, hdr->msg_version, hdr->msg_sz);
+
+	if (unlikely(unsafe_debug_plaintext)) {
+		dev_warn_once(snp_dev->dev,
+			      "Plaintext request logging enabled; migration keys and handoff secrets may be exposed.\n");
+		dev_info(snp_dev->dev,
+			 "plaintext request [seqno %lld type %d version %d vmpck %d sz %d]\n",
+			 hdr->msg_seqno, hdr->msg_type, hdr->msg_version,
+			 hdr->msg_vmpck, hdr->msg_sz);
+		print_hex_dump(KERN_INFO, "sev-guest plaintext: ", DUMP_PREFIX_OFFSET,
+			       16, 1, payload, sz, false);
+	}
 
 	return __enc_payload(snp_dev, msg, payload, sz);
 }
